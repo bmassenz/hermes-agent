@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import sys
 import time
@@ -31,6 +32,8 @@ import hermes_cli.auth as auth_mod
 from hermes_cli.auth import PROVIDER_REGISTRY
 from hermes_constants import OPENROUTER_BASE_URL
 from hermes_cli.secret_prompt import masked_secret_prompt
+
+logger = logging.getLogger(__name__)
 
 
 # Providers that support OAuth login in addition to API keys.
@@ -503,6 +506,20 @@ def auth_reset_command(args) -> None:
     provider = _normalize_provider(getattr(args, "provider", ""))
     pool = load_pool(provider)
     count = pool.reset_statuses()
+    try:
+        from agent.provider_cooldown import reset_provider_cooldown
+
+        reset_provider_cooldown(
+            provider,
+            _provider_base_url(provider),
+            requested_provider=provider,
+        )
+    except Exception:
+        logger.debug(
+            "Could not reset provider cooldown for %s",
+            provider,
+            exc_info=True,
+        )
     print(f"Reset status on {count} {provider} credentials")
 
 

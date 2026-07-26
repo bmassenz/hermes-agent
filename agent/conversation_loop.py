@@ -1810,6 +1810,72 @@ def run_conversation(
         agent._current_api_request_id = api_request_id
 
         while retry_count < max_retries:
+            # ── Profile-wide provider cooldown guard ────────────────
+            # Cron creates a fresh AIAgent for every fire, so agent-local
+            # cooldowns cannot prevent cross-job retry amplification. Admission
+            # is performed immediately before each real request. Once a finite
+            # cooldown expires, the state store leases exactly one natural
+            # half-open probe across gateway/CLI/cron processes.
+            _provider_request_started_at = time.time()
+            _provider_cooldown_admission = None
+            try:
+                from agent.provider_cooldown import (
+                    admit_provider_request,
+                    format_cooldown_remaining,
+                )
+
+                _provider_cooldown_admission = admit_provider_request(
+                    getattr(agent, "provider", "") or "",
+                    getattr(agent, "model", "") or "",
+                    getattr(agent, "base_url", "") or "",
+                    requested_provider=(
+                        getattr(agent, "requested_provider", "") or ""
+                    ),
+                )
+            except Exception:
+                logger.debug(
+                    "Provider cooldown preflight failed open",
+                    exc_info=True,
+                )
+            if (
+                _provider_cooldown_admission is not None
+                and not _provider_cooldown_admission.allowed
+            ):
+                _cooldown_wait = format_cooldown_remaining(
+                    _provider_cooldown_admission.remaining,
+                    permanent=_provider_cooldown_admission.permanent,
+                )
+                _cooldown_msg = (
+                    f"{agent.provider} is cooling down for {_cooldown_wait} "
+                    f"({_provider_cooldown_admission.reason or 'provider failure'})."
+                )
+                agent._buffer_vprint(
+                    f"⏳ {_cooldown_msg} Trying fallback..."
+                )
+                agent._buffer_status(f"⏳ {_cooldown_msg}")
+                if agent._try_activate_fallback():
+                    active_system_prompt = _sync_failover_system_message(
+                        agent, api_messages, active_system_prompt
+                    )
+                    retry_count = 0
+                    compression_attempts = 0
+                    _retry.primary_recovery_attempted = False
+                    continue
+                agent._flush_status_buffer()
+                agent._persist_session(messages, conversation_history)
+                return {
+                    "final_response": (
+                        f"⏳ {_cooldown_msg}\n\n"
+                        "No fallback provider is currently available."
+                    ),
+                    "messages": messages,
+                    "api_calls": api_call_count,
+                    "completed": False,
+                    "failed": True,
+                    "error": _cooldown_msg,
+                    "failure_reason": "provider_cooldown",
+                }
+
             # ── Nous Portal rate limit guard ──────────────────────
             # If another session already recorded that Nous is rate-
             # limited, skip the API call entirely.  Each attempt
@@ -3055,15 +3121,6 @@ def run_conversation(
                 # usable content. Empty responses still loop through the
                 # empty-retry path below; the buffer is cleared when
                 # genuinely successful content is detected later (~L4127).
-                # Clear Nous rate limit state on successful request —
-                # proves the limit has reset and other sessions can
-                # resume hitting Nous.
-                if agent.provider == "nous":
-                    try:
-                        from agent.nous_rate_guard import clear_nous_rate_limit
-                        clear_nous_rate_limit()
-                    except Exception:
-                        pass
                 agent._touch_activity(f"API call #{api_call_count} completed")
                 break  # Success, exit retry loop
 
@@ -4001,6 +4058,99 @@ def run_conversation(
                 )
                 if _is_zai_coding_overload:
                     max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
+                _is_upstream = (
+                    classified.reason == FailoverReason.upstream_rate_limit
+                )
+                pool_may_recover = (
+                    False
+                    if _is_upstream
+                    else _ra()._pool_may_recover_from_rate_limit(
+                        agent._credential_pool,
+                    )
+                )
+
+                # Persist confirmed account-route exhaustion BEFORE considering
+                # whether this turn has a fallback. The durable circuit is useful
+                # to every fresh cron/session, including when this particular job
+                # has no fallback configured. Nous 429s need extra proof because
+                # its gateway also reports model-specific upstream capacity as
+                # 429; keep its existing bucket-evidence gate.
+                _record_account_cooldown = (
+                    classified.reason == FailoverReason.billing
+                    or (
+                        classified.reason == FailoverReason.rate_limit
+                        and not pool_may_recover
+                    )
+                )
+                _genuine_nous_rate_limit = False
+                _err_resp = getattr(api_error, "response", None)
+                _err_hdrs = (
+                    getattr(_err_resp, "headers", None)
+                    if _err_resp is not None
+                    else None
+                )
+                if (
+                    _record_account_cooldown
+                    and agent.provider == "nous"
+                    and classified.reason == FailoverReason.rate_limit
+                ):
+                    try:
+                        from agent.nous_rate_guard import (
+                            is_genuine_nous_rate_limit,
+                            record_nous_rate_limit,
+                        )
+
+                        _genuine_nous_rate_limit = is_genuine_nous_rate_limit(
+                            headers=_err_hdrs,
+                            last_known_state=agent._rate_limit_state,
+                        )
+                        _record_account_cooldown = _genuine_nous_rate_limit
+                        if bool(_genuine_nous_rate_limit):
+                            # Retain the legacy file for auxiliary Nous calls.
+                            record_nous_rate_limit(
+                                headers=_err_hdrs,
+                                error_context=error_context,
+                            )
+                        else:
+                            logger.info(
+                                "Nous 429 looks like upstream capacity "
+                                "(no exhausted account bucket); provider "
+                                "cooldown remains closed."
+                            )
+                    except Exception:
+                        _record_account_cooldown = False
+                _provider_cooldown_recorded = False
+                if _record_account_cooldown:
+                    try:
+                        from agent.provider_cooldown import (
+                            record_provider_cooldown,
+                        )
+
+                        _retry_after_value = None
+                        if _err_hdrs is not None and hasattr(_err_hdrs, "get"):
+                            _retry_after_value = (
+                                _err_hdrs.get("retry-after")
+                                or _err_hdrs.get("Retry-After")
+                            )
+                        _provider_cooldown_recorded = bool(
+                            record_provider_cooldown(
+                                agent.provider,
+                                agent.model,
+                                agent.base_url,
+                                requested_provider=getattr(
+                                    agent, "requested_provider", ""
+                                ),
+                                reason=classified.reason,
+                                reset_at=(error_context or {}).get("reset_at"),
+                                retry_after=_retry_after_value,
+                                status_code=status_code,
+                            )
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Could not persist provider cooldown",
+                            exc_info=True,
+                        )
                 _should_fallback = (
                     is_rate_limited
                     or (_is_transport_failure and retry_count >= 2)
@@ -4014,13 +4164,6 @@ def run_conversation(
                     # pool can't help when the *upstream* model (DeepSeek,
                     # etc.) is throttling OpenRouter, so always fall back to a
                     # different model regardless of pool state.
-                    _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
-                    pool_may_recover = (
-                        False if _is_upstream
-                        else _ra()._pool_may_recover_from_rate_limit(
-                            agent._credential_pool,
-                        )
-                    )
                     if not pool_may_recover:
                         if _is_upstream:
                             _upstream_name = (classified.error_context or {}).get(
@@ -4047,6 +4190,17 @@ def run_conversation(
                             compression_attempts = 0
                             _retry.primary_recovery_attempted = False
                             continue
+                if _genuine_nous_rate_limit:
+                    retry_count = max(0, max_retries - 1)
+                    continue
+                if (
+                    _provider_cooldown_recorded
+                    and classified.reason == FailoverReason.rate_limit
+                ):
+                    # Re-enter once so the top-of-loop guard skips a pointless
+                    # retry and either advances another fallback or fails cleanly.
+                    retry_count = max(0, max_retries - 1)
+                    continue
 
                 # ── Auth-failure provider failover ───────────────────────
                 # A 401/403 that survives the per-provider credential-refresh
@@ -4063,6 +4217,28 @@ def run_conversation(
                 # (or the chain is exhausted), _try_activate_fallback returns
                 # False and we fall through to the existing terminal handling
                 # + provider-specific troubleshooting guidance unchanged.
+                if classified.is_auth:
+                    try:
+                        from agent.provider_cooldown import (
+                            record_provider_cooldown,
+                        )
+
+                        record_provider_cooldown(
+                            agent.provider,
+                            agent.model,
+                            agent.base_url,
+                            requested_provider=getattr(
+                                agent, "requested_provider", ""
+                            ),
+                            reason=classified.reason,
+                            reset_at=(error_context or {}).get("reset_at"),
+                            status_code=status_code,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Could not persist provider auth cooldown",
+                            exc_info=True,
+                        )
                 if (
                     classified.is_auth
                     and not _retry.auth_failover_attempted
@@ -4080,74 +4256,6 @@ def run_conversation(
                         compression_attempts = 0
                         _retry.primary_recovery_attempted = False
                         continue
-
-                # ── Nous Portal: record rate limit & skip retries ─────
-                # When Nous returns a 429 that is a genuine account-
-                # level rate limit, record the reset time to a shared
-                # file so ALL sessions (cron, gateway, auxiliary) know
-                # not to pile on, then skip further retries -- each
-                # one burns another RPH request and deepens the hole.
-                # The retry loop's top-of-iteration guard will catch
-                # this on the next pass and try fallback or bail.
-                #
-                # IMPORTANT: Nous Portal multiplexes multiple upstream
-                # providers (DeepSeek, Kimi, MiMo, Hermes).  A 429 can
-                # also mean an UPSTREAM provider is out of capacity
-                # for one specific model -- transient, clears in
-                # seconds, nothing to do with the caller's quota.
-                # Tripping the cross-session breaker on that would
-                # block every Nous model for minutes.  We use
-                # ``is_genuine_nous_rate_limit`` to tell the two
-                # apart via the 429's own x-ratelimit-* headers and
-                # the last-known-good state captured on the previous
-                # successful response.
-                if (
-                    is_rate_limited
-                    and agent.provider == "nous"
-                    and classified.reason == FailoverReason.rate_limit
-                    and not recovered_with_pool
-                ):
-                    _genuine_nous_rate_limit = False
-                    try:
-                        from agent.nous_rate_guard import (
-                            is_genuine_nous_rate_limit,
-                            record_nous_rate_limit,
-                        )
-                        _err_resp = getattr(api_error, "response", None)
-                        _err_hdrs = (
-                            getattr(_err_resp, "headers", None)
-                            if _err_resp else None
-                        )
-                        _genuine_nous_rate_limit = is_genuine_nous_rate_limit(
-                            headers=_err_hdrs,
-                            last_known_state=agent._rate_limit_state,
-                        )
-                        if _genuine_nous_rate_limit:
-                            record_nous_rate_limit(
-                                headers=_err_hdrs,
-                                error_context=error_context,
-                            )
-                        else:
-                            logger.info(
-                                "Nous 429 looks like upstream capacity "
-                                "(no exhausted bucket in headers or "
-                                "last-known state) -- not tripping "
-                                "cross-session breaker."
-                            )
-                    except Exception:
-                        pass
-                    if _genuine_nous_rate_limit:
-                        # Re-enter the loop exactly once so the
-                        # top-of-loop Nous guard handles fallback or
-                        # bails cleanly. (Setting retry_count to
-                        # max_retries would make the while condition
-                        # false immediately and the guard would never
-                        # run -- no fallback, generic exhaustion error.)
-                        retry_count = max(0, max_retries - 1)
-                        continue
-                    # Upstream capacity 429: fall through to normal
-                    # retry logic.  A different model (or the same
-                    # model a moment later) will typically succeed.
 
                 is_payload_too_large = (
                     classified.reason == FailoverReason.payload_too_large
@@ -5189,6 +5297,50 @@ def run_conversation(
                     assistant_message.content = "\n".join(parts)
                 else:
                     assistant_message.content = str(raw)
+
+            # A 200/stream completion alone is not recovery proof: several
+            # shims return empty success envelopes when their upstream failed.
+            # Clear shared cooldown evidence only after normalized visible
+            # content or at least one tool call is present, and only with the
+            # admission token belonging to this exact request.
+            _provider_response_usable = bool(
+                str(assistant_message.content or "").strip()
+                or (getattr(assistant_message, "tool_calls", None) or [])
+            )
+            if (
+                _provider_response_usable
+                and _provider_cooldown_admission is not None
+            ):
+                try:
+                    from agent.provider_cooldown import (
+                        clear_provider_cooldown,
+                    )
+
+                    clear_provider_cooldown(
+                        agent.provider,
+                        agent.model,
+                        agent.base_url,
+                        requested_provider=getattr(
+                            agent, "requested_provider", ""
+                        ),
+                        probe_id=_provider_cooldown_admission.probe_id,
+                        generation=_provider_cooldown_admission.generation,
+                        success_started_at=_provider_request_started_at,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Could not clear provider cooldown after success",
+                        exc_info=True,
+                    )
+                if agent.provider == "nous":
+                    try:
+                        from agent.nous_rate_guard import (
+                            clear_nous_rate_limit,
+                        )
+
+                        clear_nous_rate_limit()
+                    except Exception:
+                        pass
 
             try:
                 from hermes_cli.plugins import (
