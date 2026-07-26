@@ -40,6 +40,37 @@ def _goal_continuation_event(source, goal="finish the task"):
     )
 
 
+@pytest.mark.parametrize(
+    "agent_result",
+    [
+        {
+            "final_response": "Context length exceeded. Cannot compress further.",
+            "failed": True,
+        },
+        {
+            "final_response": "Context length exceeded. Cannot compress further.",
+            "compression_exhausted": True,
+        },
+    ],
+)
+def test_failed_turn_is_not_sent_to_goal_judge(agent_result):
+    """Terminal errors are visible to the user but are not goal progress."""
+    assert GatewayRunner._goal_continuation_response(agent_result) == ""
+
+
+def test_successful_turn_is_still_sent_to_goal_judge():
+    result = {
+        "final_response": "Implemented the next fix and verified its tests.",
+        "failed": False,
+        "compression_exhausted": False,
+    }
+
+    assert (
+        GatewayRunner._goal_continuation_response(result)
+        == "Implemented the next fix and verified its tests."
+    )
+
+
 @pytest.mark.asyncio
 async def test_goal_status_notice_uses_adapter_send_with_thread_metadata():
     """Regression: /goal judge status must use BasePlatformAdapter.send().

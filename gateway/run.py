@@ -5179,6 +5179,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         text = getattr(event_or_text, "text", event_or_text) or ""
         return str(text).startswith("[Continuing toward your standing goal]\nGoal:")
 
+    @staticmethod
+    def _goal_continuation_response(agent_result: Any) -> str:
+        """Return judgeable response text for a successful agent turn.
+
+        Context/compression failures intentionally carry a non-empty
+        ``final_response`` so the user sees an actionable error.  That text is
+        not progress toward a standing goal and must never be sent to the goal
+        judge: a ``continue`` verdict would enqueue the same oversized session
+        again.  Treat ``compression_exhausted`` as an independent stop signal
+        so this remains fail-closed if a future result path drops ``failed``.
+        """
+        if isinstance(agent_result, dict):
+            if agent_result.get("failed") or agent_result.get(
+                "compression_exhausted"
+            ):
+                return ""
+            final_text = str(agent_result.get("final_response") or "")
+        elif isinstance(agent_result, str):
+            final_text = agent_result
+        else:
+            return ""
+        return final_text if final_text.strip() else ""
+
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session.
 
@@ -12272,15 +12295,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # next turn makes more progress. Wrapped in try/except so a
             # broken judge never breaks normal message handling.
             try:
-                _final_text = ""
-                if isinstance(_agent_result, dict):
-                    _final_text = str(_agent_result.get("final_response") or "")
-                elif isinstance(_agent_result, str):
-                    _final_text = _agent_result
-                # Skip for empty responses (interrupted / errored) — the
-                # judge would almost always say "continue" and we'd loop
-                # on error. Let the user drive the next turn.
-                if _final_text.strip():
+                # Skip empty, failed, and compression-exhausted responses.
+                # User-facing terminal errors are intentionally non-empty, but
+                # judging them as goal progress would self-enqueue the same
+                # broken session until the turn budget is exhausted.
+                _final_text = self._goal_continuation_response(_agent_result)
+                if _final_text:
                     try:
                         session_entry = await self.async_session_store.get_or_create_session(source)
                     except Exception:
@@ -22520,6 +22540,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "completed": result_holder[0].get("completed") if result_holder[0] else None,
                 "interrupted": result_holder[0].get("interrupted", False) if result_holder[0] else False,
                 "partial": result_holder[0].get("partial", False) if result_holder[0] else False,
+                "failed": result_holder[0].get("failed", False) if result_holder[0] else False,
+                "compression_exhausted": (
+                    result_holder[0].get("compression_exhausted", False)
+                    if result_holder[0] else False
+                ),
                 "error": result_holder[0].get("error") if result_holder[0] else None,
                 "interrupt_message": result_holder[0].get("interrupt_message") if result_holder[0] else None,
                 # Soft lock-contention defer (#69870 consumer): distinct from

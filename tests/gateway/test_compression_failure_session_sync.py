@@ -60,6 +60,26 @@ class _CompressionThenFailureAgent:
         pass
 
 
+class _NonemptyCompressionExhaustionAgent(_CompressionThenFailureAgent):
+    """Mirror the user-visible terminal context error returned by the agent."""
+
+    def run_conversation(self, user_message, conversation_history=None, task_id=None, **_kwargs):
+        self.session_id = "session-after-compression"
+        return {
+            "failed": True,
+            "compression_exhausted": True,
+            "final_response": (
+                "Context length exceeded (354,055 tokens). Cannot compress further."
+            ),
+            "error": "context_length_exceeded",
+            "messages": [
+                {"role": "user", "content": "[compressed summary]"},
+                {"role": "user", "content": user_message},
+            ],
+            "api_calls": 1,
+        }
+
+
 class _StreamConsumer:
     final_response_sent = False
 
@@ -125,9 +145,11 @@ def _runner(session_store):
     return runner
 
 
-def _install_compression_failure_agent(monkeypatch):
+def _install_compression_failure_agent(
+    monkeypatch, agent_cls=_CompressionThenFailureAgent
+):
     fake_run_agent = types.ModuleType("run_agent")
-    fake_run_agent.AIAgent = _CompressionThenFailureAgent
+    fake_run_agent.AIAgent = agent_cls
     monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
     monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "0")
@@ -177,6 +199,32 @@ def test_failed_turn_still_syncs_compression_session_split(monkeypatch):
     runner._sync_telegram_topic_binding.assert_called_once_with(
         source, session_store.entry, reason="agent-run-compression"
     )
+
+
+def test_nonempty_context_exhaustion_preserves_failure_flags(monkeypatch):
+    """A user-visible error must still reach the gateway as a failed turn.
+
+    Dropping these flags bypasses the session auto-reset and lets the standing
+    goal judge enqueue the same oversized session again.
+    """
+    _install_compression_failure_agent(
+        monkeypatch, agent_cls=_NonemptyCompressionExhaustionAgent
+    )
+
+    session_store = _SessionStore()
+    runner = _runner(session_store)
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="12345",
+        chat_type="dm",
+        user_id="user-1",
+    )
+
+    result = _run_compression_failure_turn(runner, source)
+
+    assert result["final_response"].startswith("Context length exceeded")
+    assert result["failed"] is True
+    assert result["compression_exhausted"] is True
 
 
 def test_stale_run_does_not_overwrite_new_session_after_compression(monkeypatch):
