@@ -142,6 +142,16 @@ _BILLING_ERROR_CODES = frozenset({
     _XAI_SPENDING_LIMIT_ERROR_CODE,
 })
 
+# Google AI Studio returns prepaid-credit exhaustion as HTTP 429
+# RESOURCE_EXHAUSTED even though the condition is a persistent billing wall,
+# not a transient request-rate limit.  Keep these markers provider-scoped in
+# the 429 branch below: other providers can include billing-looking URLs in
+# proxied error text, and their existing 429 semantics must remain unchanged.
+_GEMINI_PREPAYMENT_BILLING_PATTERNS = (
+    "prepayment credits are depleted",
+    "billing#prepay",
+)
+
 # Patterns that indicate rate limiting (transient, will resolve)
 _RATE_LIMIT_PATTERNS = [
     "rate limit",
@@ -1034,6 +1044,19 @@ def _classify_by_status(
         # endpoint is still busy, and does nothing for a single-key user).
         # Disambiguate on the error body so an overload 429 takes the
         # transient-overload path instead of burning the pool. (#14038)
+        if (
+            provider == "gemini"
+            and any(
+                marker in error_msg
+                for marker in _GEMINI_PREPAYMENT_BILLING_PATTERNS
+            )
+        ):
+            return result_fn(
+                FailoverReason.billing,
+                retryable=False,
+                should_rotate_credential=True,
+                should_fallback=True,
+            )
         if any(p in error_msg for p in _OVERLOADED_PATTERNS):
             return result_fn(
                 FailoverReason.overloaded,

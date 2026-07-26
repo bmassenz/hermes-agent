@@ -117,6 +117,35 @@ class TestFallbackChainAdvancement:
             assert agent.model == "glm-4.7"
             assert agent._fallback_index == 2
 
+    def test_persists_billing_route_after_fallback(self):
+        """Durable session status must follow the active fallback provider."""
+        fb = [{"provider": "openai", "model": "gpt-4o"}]
+        agent = _make_agent(fallback_model=fb)
+        agent.session_id = "session-1"
+
+        class _SessionDB:
+            def __init__(self):
+                self.update_session_billing_route = MagicMock()
+
+            def __bool__(self):
+                # Do not make the minimal agent treat this as a fully bound
+                # session store in unrelated fallback setup paths.
+                return False
+
+        agent._session_db = _SessionDB()
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            return_value=(_mock_client(), "gpt-4o"),
+        ):
+            assert agent._try_activate_fallback() is True
+
+        agent._session_db.update_session_billing_route.assert_called_once_with(
+            "session-1",
+            provider="openai",
+            base_url="https://openrouter.ai/api/v1",
+            billing_mode="chat_completions",
+        )
+
     def test_all_exhausted_returns_false(self):
         fbs = [{"provider": "openai", "model": "gpt-4o"}]
         agent = _make_agent(fallback_model=fbs)

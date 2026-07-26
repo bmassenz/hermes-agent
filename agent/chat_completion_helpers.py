@@ -1917,6 +1917,28 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
         # answering, so "what model are you?" doesn't report the primary.
         rewrite_prompt_model_identity(agent, fb_model, fb_provider)
 
+        # Persist the active fallback route for gateway/session status and
+        # billing attribution.  Fallback activation mutates the in-memory
+        # agent, but without this write the durable session row keeps the
+        # primary provider (for example ``anthropic``) beside the fallback
+        # model (for example ``gpt-5.6-sol``), causing /status to mislabel the
+        # provider and cost attribution until the next explicit /model switch.
+        _session_db = getattr(agent, "_session_db", None)
+        _session_id = getattr(agent, "session_id", None)
+        if _session_db is not None and _session_id:
+            try:
+                _session_db.update_session_billing_route(
+                    _session_id,
+                    provider=agent.provider,
+                    base_url=agent.base_url,
+                    billing_mode=agent.api_mode,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to persist billing route after fallback activation",
+                    exc_info=True,
+                )
+
         agent._buffer_status(
             f"🔄 Primary model failed — switching to fallback: "
             f"{fb_model} via {fb_provider}"

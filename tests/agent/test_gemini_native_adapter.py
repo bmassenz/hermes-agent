@@ -355,6 +355,38 @@ def test_native_http_error_keeps_status_and_retry_after():
     assert "quota exhausted" in str(err)
 
 
+def test_native_prepayment_429_is_nonretryable_billing_exhaustion():
+    """The real Gemini adapter error shape must bypass same-key 429 retries."""
+    from agent.error_classifier import FailoverReason, classify_api_error
+    from agent.gemini_native_adapter import gemini_http_error
+
+    response = DummyResponse(
+        status_code=429,
+        payload={
+            "error": {
+                "code": 429,
+                "message": (
+                    "Your prepayment credits are depleted. Please go to AI "
+                    "Studio to buy credits: "
+                    "https://aistudio.google.com/app/apikey?billing#prepay"
+                ),
+                "status": "RESOURCE_EXHAUSTED",
+            }
+        },
+    )
+
+    classified = classify_api_error(
+        gemini_http_error(response),
+        provider="gemini",
+        model="gemini-3.6-flash",
+    )
+
+    assert classified.reason == FailoverReason.billing
+    assert classified.retryable is False
+    assert classified.should_rotate_credential is True
+    assert classified.should_fallback is True
+
+
 def test_native_client_accepts_injected_http_client():
     from agent.gemini_native_adapter import GeminiNativeClient
 

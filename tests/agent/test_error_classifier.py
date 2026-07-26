@@ -371,6 +371,74 @@ class TestClassifyApiError:
         assert result.reason == FailoverReason.rate_limit
         assert result.should_fallback is True
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Your prepayment credits are depleted. Please buy more credits.",
+            "Manage prepaid credits at https://aistudio.google.com/app/apikey?billing#prepay",
+        ],
+    )
+    def test_gemini_429_prepayment_exhaustion_is_nonretryable_billing(
+        self, message
+    ):
+        """AI Studio prepaid-credit exhaustion is a billing wall, not a
+        transient 429.  The main loop must rotate/fallback immediately instead
+        of retrying the same depleted key.
+        """
+        e = MockAPIError(
+            "Gemini HTTP 429 (RESOURCE_EXHAUSTED)",
+            status_code=429,
+            body={
+                "error": {
+                    "code": 429,
+                    "message": message,
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+
+        result = classify_api_error(
+            e,
+            provider="gemini",
+            model="gemini-3.6-flash",
+        )
+
+        assert result.reason == FailoverReason.billing
+        assert result.retryable is False
+        assert result.should_rotate_credential is True
+        assert result.should_fallback is True
+
+    def test_gemini_ordinary_resource_exhausted_429_remains_rate_limit(self):
+        """Only the prepaid-credit markers are persistent billing exhaustion."""
+        e = MockAPIError(
+            "Gemini HTTP 429 (RESOURCE_EXHAUSTED)",
+            status_code=429,
+            body={
+                "error": {
+                    "code": 429,
+                    "message": "Rate limit exceeded; retry after 30 seconds.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+
+        result = classify_api_error(e, provider="gemini")
+
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
+    def test_non_gemini_429_is_not_reclassified_by_gemini_prepay_marker(self):
+        """Keep the new exception scoped to the native Gemini provider."""
+        e = MockAPIError(
+            "See https://example.invalid/billing#prepay",
+            status_code=429,
+        )
+
+        result = classify_api_error(e, provider="custom")
+
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
     def test_alibaba_rate_increased_too_quickly(self):
         """Alibaba/DashScope returns a unique throttling message.
 
@@ -2169,4 +2237,3 @@ class Test408RequestTimeout:
         assert result.retryable is False
         assert result.should_fallback is True
         assert result.should_compress is False
-
